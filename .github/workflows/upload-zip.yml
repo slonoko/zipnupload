@@ -11,6 +11,7 @@ permissions:
 jobs:
   zip-and-upload:
     runs-on: ubuntu-latest
+    timeout-minutes: 120  # 2 hours timeout for large file uploads
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,13 +29,65 @@ jobs:
         run: |
           set -euo pipefail
           echo "Uploading $archive to https://httpbin.org/post"
-          # Perform multipart/form-data upload so the file is visible in httpbin's files section
-          HTTP_CODE=$(curl -s -w '%{http_code}' -o response.json -X POST -F "file=@$archive" https://httpbin.org/post || true)
-          echo "HTTP status: $HTTP_CODE"
-          # Show a short snippet of the response for logging
+          
+          # Get file size for progress monitoring
+          FILE_SIZE=$(stat -c%s "$archive")
+          echo "File size: $(numfmt --to=iec-i --suffix=B $FILE_SIZE)"
+          
+          # Function to attempt upload with retries
+          upload_with_retry() {
+            local max_retries=3
+            local retry_delay=10
+            local attempt=1
+            
+            while [ $attempt -le $max_retries ]; do
+              echo "Upload attempt $attempt of $max_retries"
+              
+              # Use curl with extended timeouts and retry settings for large files
+              HTTP_CODE=$(curl \
+                --max-time 3600 \
+                --connect-timeout 60 \
+                --retry 3 \
+                --retry-delay 5 \
+                --retry-max-time 600 \
+                --progress-bar \
+                --compressed \
+                -w '%{http_code}' \
+                -o response.json \
+                -X POST \
+                -F "file=@$archive" \
+                https://httpbin.org/post 2>/dev/null || echo "000")
+              
+              echo "HTTP status: $HTTP_CODE"
+              
+              if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
+                echo "Upload successful!"
+                return 0
+              elif [ "$HTTP_CODE" = "000" ]; then
+                echo "Upload failed - connection error"
+              else
+                echo "Upload failed with HTTP status: $HTTP_CODE"
+              fi
+              
+              if [ $attempt -lt $max_retries ]; then
+                echo "Retrying in $retry_delay seconds..."
+                sleep $retry_delay
+                retry_delay=$((retry_delay * 2))  # Exponential backoff
+              fi
+              
+              attempt=$((attempt + 1))
+            done
+            
+            return 1
+          }
+          
+          # Perform upload with retry logic
+          if upload_with_retry; then
+            echo "Upload completed successfully"
+            # Show a short snippet of the response for logging
             head -c 500 response.json || true
-          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
-            echo "Upload failed" >&2
+          else
+            echo "Upload failed after all retry attempts" >&2
             exit 1
           fi
 
@@ -42,4 +95,10 @@ jobs:
         if: always()
         run: |
           echo "Archive: $archive" >> $GITHUB_STEP_SUMMARY
-          echo "Upload HTTP status: ${HTTP_CODE:-unknown}" >> $GITHUB_STEP_SUMMARY
+          if [ -f response.json ]; then
+            RESPONSE_SIZE=$(stat -c%s response.json 2>/dev/null || echo "0")
+            echo "Upload response size: $RESPONSE_SIZE bytes" >> $GITHUB_STEP_SUMMARY
+            echo "Upload completed: $([ $RESPONSE_SIZE -gt 0 ] && echo "✅ Success" || echo "❌ Failed")" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "Upload completed: ❌ Failed (no response file)" >> $GITHUB_STEP_SUMMARY
+          fi
