@@ -1,0 +1,45 @@
+name: Zip and Upload Repository
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  zip-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create zip archive
+        run: |
+          set -euo pipefail
+          ARCHIVE_NAME="repo-$(date +%Y%m%d-%H%M%S).zip"
+          # Use git archive to avoid including the .git directory and untracked files
+          git archive -o "$ARCHIVE_NAME" HEAD
+          echo "archive=$ARCHIVE_NAME" >> $GITHUB_ENV
+          ls -lh "$ARCHIVE_NAME"
+
+      - name: Upload zip via POST
+        run: |
+          set -euo pipefail
+          echo "Uploading $archive to https://httpbin.org/post"
+          # Perform multipart/form-data upload so the file is visible in httpbin's files section
+          HTTP_CODE=$(curl -s -w '%{http_code}' -o response.json -X POST -F "file=@$archive" https://httpbin.org/post || true)
+          echo "HTTP status: $HTTP_CODE"
+          # Show a short snippet of the response for logging
+            head -c 500 response.json || true
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "Upload failed" >&2
+            exit 1
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "Archive: $archive" >> $GITHUB_STEP_SUMMARY
+          echo "Upload HTTP status: ${HTTP_CODE:-unknown}" >> $GITHUB_STEP_SUMMARY
